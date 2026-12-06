@@ -1,0 +1,24 @@
+# Render Blueprint: one free web service that builds the React frontend
+# and serves it from FastAPI. Deploy it with:
+# https://render.com/deploy?repo=https://github.com/daviesteban013-debug/Nexus-Quant
+services:
+  - type: web
+    name: nexus-quant
+    runtime: python
+    plan: free
+    region: virginia
+    branch: master
+    autoDeploy: true
+    buildCommand: bash build.sh
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: NODE_VERSION
+        value: "22"
+      # Open demo: no login. To turn the login back on, remove this and set
+      # REACT_APP_SUPABASE_URL, REACT_APP_SUPABASE_ANON_KEY and
+      # SUPABASE_JWT_SECRET.
+      - key: DEMO_MODE
+        value: "true"
