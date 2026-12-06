@@ -433,15 +433,24 @@ def compute_smc_signals(df: pd.DataFrame, sma_fast: int) -> Tuple[pd.DataFrame, 
     df_feat = df.copy()
 
     window = 11
+    # A swing at bar p is the extreme of bars p-half..p+half, so it is only
+    # known once bar p+half has closed.
+    half = window // 2
+    # Pivot flags, marked on the swing bar itself. The centred window reads
+    # `half` bars ahead, so SMC_SwingHigh/SMC_SwingLow are hindsight labels:
+    # nothing below may use them without the confirmation lag.
     swing_high = df_feat["High"].eq(df_feat["High"].rolling(window=window, center=True).max())
     swing_low = df_feat["Low"].eq(df_feat["Low"].rolling(window=window, center=True).min())
     swing_high = swing_high.fillna(False)
     swing_low = swing_low.fillna(False)
 
+    # Release each swing price on its confirmation bar (p+half), so bar t only
+    # sees swings confirmed by its own close. simulate_broker fills at that
+    # close, so the signal never uses a bar after t.
     swing_high_price = df_feat["High"].where(swing_high)
     swing_low_price = df_feat["Low"].where(swing_low)
-    prev_swing_high = swing_high_price.shift(1).ffill()
-    prev_swing_low = swing_low_price.shift(1).ffill()
+    prev_swing_high = swing_high_price.shift(half).ffill()
+    prev_swing_low = swing_low_price.shift(half).ffill()
 
     bos_bull = df_feat["Close"] > prev_swing_high
     bos_bear = df_feat["Close"] < prev_swing_low
