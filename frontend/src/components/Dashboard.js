@@ -60,13 +60,15 @@ export default function Dashboard({
           <div className="text-[11px] tracking-widest">
             NEXUS QUANT | {header.user} | NET {stats.net} | RET {stats.ret} | TRADES {stats.trades} | AI {stats.ai}
           </div>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="px-2 py-1 border border-white/10 text-[11px] tracking-widest hover:border-white/20"
-          >
-            EXIT
-          </button>
+          {onSignOut ? (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="px-2 py-1 border border-white/10 text-[11px] tracking-widest hover:border-white/20"
+            >
+              EXIT
+            </button>
+          ) : null}
         </div>
       </div>
 

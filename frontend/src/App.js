@@ -19,9 +19,12 @@ const getApiBase = () => {
 };
 
 const API_BASE = getApiBase();
-const supabaseUrl = process.env.REACT_APP_SUPABASE_URL || 'http://placeholder.supabase.co';
-const supabaseKey = process.env.REACT_APP_SUPABASE_ANON_KEY || 'placeholder';
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabaseUrl = process.env.REACT_APP_SUPABASE_URL;
+const supabaseKey = process.env.REACT_APP_SUPABASE_ANON_KEY;
+// Without Supabase settings at build time the app runs as an open demo:
+// no login screen. The backend must then run with DEMO_MODE=true.
+const AUTH_ENABLED = Boolean(supabaseUrl && supabaseKey);
+const supabase = AUTH_ENABLED ? createClient(supabaseUrl, supabaseKey) : null;
 
 function App() {
   // ── Auth State ──
@@ -45,6 +48,7 @@ function App() {
 
   // ── Auth Effects & Handlers ──
   useEffect(() => {
+    if (!supabase) return undefined;
     supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => setSession(session));
     return () => subscription.unsubscribe();
@@ -75,11 +79,8 @@ function App() {
         capital,
         asset_class: assetClass,
       });
-      const res = await fetch(`${API_BASE}/api/backtest?${params}`, {
-        headers: {
-          'Authorization': `Bearer ${session?.access_token}`
-        }
-      });
+      const headers = session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
+      const res = await fetch(`${API_BASE}/api/backtest?${params}`, { headers });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Execution failed');
       setResult(data);
@@ -91,7 +92,7 @@ function App() {
   };
 
   // ── Auth Gate (Login/Register) ──
-  if (!session) {
+  if (AUTH_ENABLED && !session) {
     return <Login supabase={supabase} />;
   }
 
@@ -99,7 +100,7 @@ function App() {
   return (
     <Dashboard
       session={session}
-      onSignOut={handleSignOut}
+      onSignOut={AUTH_ENABLED ? handleSignOut : null}
       assetClass={assetClass}
       setAssetClass={handleAssetClassChange}
       ticker={ticker}

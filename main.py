@@ -32,6 +32,8 @@ load_dotenv()
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
+# Open demo: the API needs no login. Must be switched on explicitly.
+DEMO_MODE = os.getenv("DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
 
 def _configure_yfinance_cache():
     cache_dir = os.getenv("YFINANCE_CACHE_DIR") or os.path.join(tempfile.gettempdir(), "py-yfinance")
@@ -62,9 +64,13 @@ def supabase_request(method, path, json_body=None):
     resp = http_client.request(method, url, headers=headers, json=json_body, timeout=10)
     return resp
 
-security = HTTPBearer()
+security = HTTPBearer(auto_error=False)
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
+    if DEMO_MODE:
+        return {"sub": "demo", "role": "demo"}
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
     if not SUPABASE_JWT_SECRET:
         raise HTTPException(status_code=500, detail="SUPABASE_JWT_SECRET is not configured.")
     try:
@@ -1126,7 +1132,7 @@ async def health_check():
         except Exception as e:
             db_status = f"error: {str(e)}"
 
-    return {"service": "Nexus Quant API", "status": "online", "version": "2.1.0", "database": db_status}
+    return {"service": "Nexus Quant API", "status": "online", "version": "2.1.0", "database": db_status, "demo_mode": DEMO_MODE}
 
 
 # ─────────────────────────────────────────────────────────
