@@ -122,6 +122,10 @@ INTERVAL_CONFIG = {
     "1d":  {"period": "max",  "interval": "1d"},
 }
 
+# Performance heatmap: keep only the most recent N ISO weeks that have closing
+# trades, so a decades-long "1d"/"max" backtest stays a readable 5 x N grid.
+HEATMAP_MAX_WEEKS = 52
+
 INDEX_TICKERS = {
     "s&p 500": "^GSPC",
     "nasdaq 100": "^NDX",
@@ -864,7 +868,11 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
 
         d_obj = pd.to_datetime(t["date"])
         day_name = d_obj.strftime("%a")
-        w_str = f"W{d_obj.isocalendar()[1]}"
+        # Key by ISO year + ISO week. A bare week number would merge week 24 of
+        # 1987 with week 24 of 2019 on multi-year backtests. The ISO year (not the
+        # calendar year) keeps e.g. Mon 2019-12-30 in "2020-W01".
+        iso_year, iso_week, _ = d_obj.isocalendar()
+        w_str = f"{iso_year}-W{iso_week:02d}"
         if w_str not in ordered_weeks:
             ordered_weeks.append(w_str)
         if day_name in heatmap_dict:
@@ -872,10 +880,14 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
 
     profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else "MAX"
 
+    # Trades are recorded in bar order, so the tail of ordered_weeks is the
+    # most recent weeks (still in first-appearance order).
+    heatmap_weeks = ordered_weeks[-HEATMAP_MAX_WEEKS:]
+
     heatmap_data = []
     for day in ["Mon", "Tue", "Wed", "Thu", "Fri"]:
         series_data = []
-        for w in ordered_weeks:
+        for w in heatmap_weeks:
             series_data.append({"x": w, "y": round(heatmap_dict[day].get(w, 0.0), 2)})
         heatmap_data.append({"name": day, "data": series_data})
 
