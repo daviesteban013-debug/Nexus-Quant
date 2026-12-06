@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState, memo } from 'react';
-import { createChart, CandlestickSeries, LineSeries, HistogramSeries } from 'lightweight-charts';
+import { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, HistogramSeries } from 'lightweight-charts';
 import '../App.css';
 import DrawingOverlayCanvas from './drawings/DrawingOverlayCanvas';
 
@@ -7,6 +7,7 @@ function PriceAnalysisPane({ data, isForex, height, showFibs }) {
   const priceHostRef = useRef(null);
   const priceChartRef = useRef(null);
   const candleSeriesRef = useRef(null);
+  const markersRef = useRef(null);
   const fastSeriesRef = useRef(null);
   const slowSeriesRef = useRef(null);
   const volumeSeriesRef = useRef(null);
@@ -164,6 +165,7 @@ function PriceAnalysisPane({ data, isForex, height, showFibs }) {
 
     priceChartRef.current = chart;
     candleSeriesRef.current = candles;
+    markersRef.current = createSeriesMarkers(candles, []);
     fastSeriesRef.current = fast;
     slowSeriesRef.current = slow;
     volumeSeriesRef.current = volume;
@@ -174,6 +176,7 @@ function PriceAnalysisPane({ data, isForex, height, showFibs }) {
       chart.remove();
       priceChartRef.current = null;
       candleSeriesRef.current = null;
+      markersRef.current = null;
       fastSeriesRef.current = null;
       slowSeriesRef.current = null;
       volumeSeriesRef.current = null;
@@ -192,7 +195,7 @@ function PriceAnalysisPane({ data, isForex, height, showFibs }) {
     slowSeriesRef.current.setData(slowData);
     volumeSeriesRef.current.setData(volumeHistData);
 
-    candleSeriesRef.current.setMarkers(markers);
+    markersRef.current?.setMarkers(markers);
 
     const nextFitKey = `${data?.ticker || ''}:${data?.interval || ''}:${isForex ? 'fx' : 'eq'}`;
     if (fitKeyRef.current !== nextFitKey) {

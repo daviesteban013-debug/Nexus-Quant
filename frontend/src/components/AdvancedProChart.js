@@ -1,5 +1,5 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { createChart, CandlestickSeries, LineSeries, HistogramSeries } from 'lightweight-charts';
+import { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, HistogramSeries } from 'lightweight-charts';
 import '../App.css';
 import { DrawingsProvider } from './drawings/DrawingsContext';
 import DrawingToolbar from './drawings/DrawingToolbar';
@@ -31,6 +31,7 @@ function AdvancedProChart({ data, isForex, isFullscreen, onToggleFullscreen }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
   const candleSeriesRef = useRef(null);
+  const markersRef = useRef(null);
   const fastSeriesRef = useRef(null);
   const slowSeriesRef = useRef(null);
   const volumeSeriesRef = useRef(null);
@@ -265,6 +266,7 @@ function AdvancedProChart({ data, isForex, isFullscreen, onToggleFullscreen }) {
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
+    markersRef.current = createSeriesMarkers(candleSeries, []);
     fastSeriesRef.current = fast;
     slowSeriesRef.current = slow;
     volumeSeriesRef.current = volume;
@@ -313,6 +315,7 @@ function AdvancedProChart({ data, isForex, isFullscreen, onToggleFullscreen }) {
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
+      markersRef.current = null;
       fastSeriesRef.current = null;
       slowSeriesRef.current = null;
       volumeSeriesRef.current = null;
@@ -342,7 +345,7 @@ function AdvancedProChart({ data, isForex, isFullscreen, onToggleFullscreen }) {
     fast.setData(fastData);
     slow.setData(slowData);
 
-    candleSeries.setMarkers(markers);
+    markersRef.current?.setMarkers(markers);
 
     fibLinesRef.current.forEach((line) => {
       try {

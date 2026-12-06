@@ -132,17 +132,29 @@ INDEX_TICKERS = {
 def _normalize_symbol_name(name: str) -> str:
     return " ".join(str(name).strip().lower().split())
 
+def _cache_arg(args: tuple, kwargs: dict, name: str, index: int, default: Any = "") -> Any:
+    """Read a cached function's argument by name, falling back to its position."""
+    if name in kwargs:
+        return kwargs[name]
+    if len(args) > index:
+        return args[index]
+    return default
+
 def _market_key_builder(
     func: Any,
-    namespace: str,
-    request: Optional[Any],
-    response: Optional[Any],
-    *args: Any,
-    **kwargs: Any,
+    namespace: str = "",
+    *,
+    request: Optional[Any] = None,
+    response: Optional[Any] = None,
+    args: tuple = (),
+    kwargs: Optional[Dict[str, Any]] = None,
 ) -> str:
-    ticker = kwargs.get("ticker") if "ticker" in kwargs else (args[0] if len(args) > 0 else "")
-    interval = kwargs.get("interval") if "interval" in kwargs else (args[1] if len(args) > 1 else "")
-    return f"{namespace}:{str(ticker)}:{str(interval)}"
+    # fastapi-cache2 passes the wrapped call's arguments as the `args` and
+    # `kwargs` keywords, not as *args/**kwargs.
+    kwargs = kwargs or {}
+    ticker = _cache_arg(args, kwargs, "ticker", 0)
+    interval = _cache_arg(args, kwargs, "interval", 1)
+    return f"{namespace}:{ticker}:{interval}"
 
 def _df_to_cache_payload(df: pd.DataFrame) -> Dict[str, list]:
     payload_df = df.copy()
@@ -932,18 +944,17 @@ async def _run_backtest(
 
 def _backtest_key_builder(
     func: Any,
-    namespace: str,
-    request: Optional[Any],
-    response: Optional[Any],
-    *args: Any,
-    **kwargs: Any,
+    namespace: str = "",
+    *,
+    request: Optional[Any] = None,
+    response: Optional[Any] = None,
+    args: tuple = (),
+    kwargs: Optional[Dict[str, Any]] = None,
 ) -> str:
+    kwargs = kwargs or {}
+
     def _g(k, i, default=""):
-        if k in kwargs:
-            return kwargs.get(k, default)
-        if len(args) > i:
-            return args[i]
-        return default
+        return _cache_arg(args, kwargs, k, i, default)
 
     ticker = _g("ticker", 0)
     interval = _g("interval", 1)

@@ -1,5 +1,5 @@
 import React, { memo, useEffect, useMemo, useRef } from 'react';
-import { createChart, CandlestickSeries, HistogramSeries } from 'lightweight-charts';
+import { createChart, createSeriesMarkers, CandlestickSeries, HistogramSeries } from 'lightweight-charts';
 
 function intervalToSeconds(interval) {
   const v = String(interval || '').trim();
@@ -17,6 +17,7 @@ function FastChart({ data, isForex }) {
   const chartRef = useRef(null);
   const candleRef = useRef(null);
   const deltaRef = useRef(null);
+  const markersRef = useRef(null);
   const roRef = useRef(null);
   const socketRef = useRef(null);
   const lastCandleRef = useRef(null);
@@ -47,16 +48,18 @@ function FastChart({ data, isForex }) {
 
   const markers = useMemo(() => {
     const trades = Array.isArray(data?.trades) ? data.trades : [];
-    return trades.map((t) => {
-      const isBuy = String(t.type || '').includes('BUY') || String(t.type || '').includes('COVER');
-      return {
-        time: new Date(t.date).getTime() / 1000,
-        position: isBuy ? 'belowBar' : 'aboveBar',
-        color: isBuy ? '#00FFA3' : '#FF3B30',
-        shape: isBuy ? 'arrowUp' : 'arrowDown',
-        text: isBuy ? 'BUY' : 'SELL',
-      };
-    });
+    return trades
+      .map((t) => {
+        const isBuy = String(t.type || '').includes('BUY') || String(t.type || '').includes('COVER');
+        return {
+          time: new Date(t.date).getTime() / 1000,
+          position: isBuy ? 'belowBar' : 'aboveBar',
+          color: isBuy ? '#00FFA3' : '#FF3B30',
+          shape: isBuy ? 'arrowUp' : 'arrowDown',
+          text: isBuy ? 'BUY' : 'SELL',
+        };
+      })
+      .sort((a, b) => a.time - b.time);
   }, [data?.trades]);
 
   useEffect(() => {
@@ -111,6 +114,7 @@ function FastChart({ data, isForex }) {
     chartRef.current = chart;
     candleRef.current = candleSeries;
     deltaRef.current = deltaSeries;
+    markersRef.current = createSeriesMarkers(candleSeries, []);
 
     const ro = new ResizeObserver((entries) => {
       const cr = entries[0]?.contentRect;
@@ -132,6 +136,7 @@ function FastChart({ data, isForex }) {
       chartRef.current = null;
       candleRef.current = null;
       deltaRef.current = null;
+      markersRef.current = null;
     };
   }, [isForex]);
 
@@ -139,7 +144,7 @@ function FastChart({ data, isForex }) {
     if (!candleRef.current || !deltaRef.current) return;
     candleRef.current.setData(candles);
     deltaRef.current.setData(deltaHist);
-    candleRef.current.setMarkers(markers);
+    markersRef.current?.setMarkers(markers);
     if (candles.length > 0) {
       chartRef.current.timeScale().fitContent();
       lastCandleRef.current = { ...candles[candles.length - 1] };
