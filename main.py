@@ -4,6 +4,7 @@ FastAPI backend: Pure REST API for HFT Scalping & Paper Trading Engine
 """
 
 import os
+import logging
 import math
 import tempfile
 import time
@@ -32,6 +33,8 @@ load_dotenv()
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
+
+logger = logging.getLogger("nexus_quant")
 
 def _configure_yfinance_cache():
     cache_dir = os.getenv("YFINANCE_CACHE_DIR") or os.path.join(tempfile.gettempdir(), "py-yfinance")
@@ -62,23 +65,82 @@ def supabase_request(method, path, json_body=None):
     resp = http_client.request(method, url, headers=headers, json=json_body, timeout=10)
     return resp
 
+# ─────────────────────────────────────────────────────────
+# AUTH (Supabase access tokens)
+# ─────────────────────────────────────────────────────────
+# Newer Supabase projects sign access tokens with an asymmetric key (ES256 or
+# RS256) published at the project's JWKS endpoint; legacy projects sign with
+# the shared HS256 JWT secret. Either or both may be configured.
+SUPABASE_JWT_AUDIENCE = "authenticated"
+_ASYMMETRIC_JWT_ALGS = ("ES256", "RS256")
+_JWT_LEEWAY_SECONDS = 30  # tolerate small clock skew on exp/iat/nbf
+
+def _build_jwks_client() -> Optional[jwt.PyJWKClient]:
+    if not SUPABASE_URL:
+        return None
+    jwks_url = f"{SUPABASE_URL.rstrip('/')}/auth/v1/.well-known/jwks.json"
+    try:
+        # Created once and reused: it caches the fetched key set (5 min) and
+        # refetches early, at most every 30 s, when it meets an unknown kid.
+        return jwt.PyJWKClient(jwks_url, timeout=5)
+    except jwt.PyJWKClientError:
+        logger.error("SUPABASE_URL is not a valid http(s) URL; JWKS verification disabled.")
+        return None
+
+_jwks_client = _build_jwks_client()
+
+def _verify_supabase_jwt(token: str) -> dict:
+    """Verify signature, exp and aud of a Supabase access token; return its claims."""
+    header = jwt.get_unverified_header(token)
+    alg = header.get("alg")
+    if alg in _ASYMMETRIC_JWT_ALGS:
+        if _jwks_client is None:
+            raise jwt.InvalidTokenError(f"{alg} token, but SUPABASE_URL is not set")
+        kid = header.get("kid")
+        if not kid:
+            raise jwt.InvalidTokenError(f"{alg} token has no kid")
+        # Passing the PyJWK itself pins verification to the key's own algorithm.
+        key = _jwks_client.get_signing_key(kid)
+        algorithms = [alg]
+    elif alg == "HS256":
+        if not SUPABASE_JWT_SECRET:
+            raise jwt.InvalidTokenError("HS256 token, but SUPABASE_JWT_SECRET is not set")
+        key = SUPABASE_JWT_SECRET
+        algorithms = ["HS256"]
+    else:
+        raise jwt.InvalidAlgorithmError(f"unsupported alg {alg!r}")
+    return jwt.decode(
+        token,
+        key,
+        algorithms=algorithms,
+        audience=SUPABASE_JWT_AUDIENCE,
+        leeway=_JWT_LEEWAY_SECONDS,
+        options={"require": ["exp", "aud", "sub"]},
+    )
+
 security = HTTPBearer()
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    if not SUPABASE_JWT_SECRET:
-        raise HTTPException(status_code=500, detail="SUPABASE_JWT_SECRET is not configured.")
-    try:
-        # Supabase newer projects sign with ES256. 
-        # For this demo, we bypass local cryptographic signature validation 
-        # to avoid needing the cryptography library and downloading JWKS keys.
-        # This keeps the HFT endpoints ultra-fast.
-        payload = jwt.decode(
-            credentials.credentials,
-            options={"verify_signature": False}
+# Sync on purpose: FastAPI runs it in the threadpool, so a JWKS fetch
+# (blocking urllib) never stalls the event loop.
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    if _jwks_client is None and not SUPABASE_JWT_SECRET:
+        raise HTTPException(
+            status_code=500,
+            detail="Authentication is not configured: set SUPABASE_URL and/or SUPABASE_JWT_SECRET.",
         )
-        return payload
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=f"Invalid authentication credentials: {e}")
+    try:
+        return _verify_supabase_jwt(credentials.credentials)
+    except jwt.PyJWKClientConnectionError as e:
+        logger.warning("Could not fetch Supabase JWKS: %s", e)
+    except jwt.PyJWTError as e:
+        logger.info("Rejected access token: %s: %s", type(e).__name__, e)
+    except Exception:
+        logger.exception("Unexpected error while verifying access token")
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid authentication credentials.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 # ─────────────────────────────────────────────────────────
 # APP INIT
