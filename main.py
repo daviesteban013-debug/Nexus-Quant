@@ -541,6 +541,19 @@ def compute_smc_signals(df: pd.DataFrame, sma_fast: int) -> Tuple[pd.DataFrame, 
     return df_feat, {"direction": direction, "confidence_score": conf}
 
 
+def _short_stop_out_price(entry_price: float, shares: int, collateral: float, commission: float,
+                          use_pips: bool, slippage_abs: float, spread_abs: float) -> float:
+    """Market price at which covering a short would consume all of its collateral.
+
+    Covering at this price (ask = price + slippage + spread) and paying the
+    commission leaves exactly zero cash, so it is the broker's stop-out level.
+    """
+    max_cover_fill = entry_price + (collateral - commission) / shares
+    if use_pips:
+        return max_cover_fill - slippage_abs - spread_abs
+    return max_cover_fill / (1 + SLIPPAGE_PCT + SPREAD_PCT)
+
+
 def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks",
                     ticker: str = "", stop_loss_pct: float = 0, take_profit_pct: float = 0) -> dict:
     """
@@ -548,6 +561,22 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
     and optional stop-loss / take-profit triggers.
     Bi-directional: LONG (buy/sell) and SHORT (short/cover).
     Supports both equities (percentage-based) and forex (pip-based) pricing.
+
+    Account model (no leverage, equity never goes below zero):
+    - Orders fill at the bar's close, plus or minus slippage and spread.
+    - A LONG spends the account's cash on shares. A SHORT sells shares worth up
+      to the account's cash and locks that cash as collateral (1x the short's
+      entry notional).
+    - Equity is marked to market at each close:
+      long = cash + shares * close; short = collateral + (entry - close) * shares.
+    - A short's loss has no natural limit, so the short is force-covered
+      ("COVER (MARGIN CALL)") as soon as the bar's high reaches the price at
+      which covering would use up all of its collateral. If the bar opens past
+      that level, the cover fills at the open, and any loss beyond the
+      collateral is written off (negative balance protection).
+    - A commission is never charged beyond the cash the account holds.
+    The worst outcome is a wiped-out account (equity 0, -100% return). After
+    that, no new positions are opened.
     """
     # ── Fee model selection ──
     if asset_class == "forex":
@@ -579,6 +608,50 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
     returns_list = []
     prev_equity = capital
 
+    def quote(px: float) -> Tuple[float, float]:
+        """(bid, ask) for a close price after slippage and spread."""
+        if use_pips:
+            return px - slippage_abs - spread_abs, px + slippage_abs + spread_abs
+        return px * (1 - SLIPPAGE_PCT - SPREAD_PCT), px * (1 + SLIPPAGE_PCT + SPREAD_PCT)
+
+    def close_long(sell_price: float, date_str: str, trade_type: str, reason: str) -> None:
+        nonlocal buying_power, position, total_commissions, trade_count
+        proceeds = sell_price * position
+        fee = round(min(commission, buying_power + proceeds), 2)  # e.g. a position that became worthless
+        realized_pnl = (sell_price - entry_price) * position
+        buying_power += proceeds - fee
+        total_commissions += fee
+        trade_count += 1
+        trades.append({
+            "date": date_str, "type": trade_type,
+            "price": round(sell_price, price_dec), "shares": position,
+            "fee": fee, "pnl": round(realized_pnl - fee, 2),
+            "reason": reason,
+        })
+        position = 0
+
+    def cover_short(cover_price: float, date_str: str, trade_type: str, reason: str) -> None:
+        nonlocal buying_power, locked_margin, position, total_commissions, trade_count
+        shares = abs(position)
+        cash = locked_margin + (entry_price - cover_price) * shares
+        fee = round(min(commission, max(cash, 0.0)), 2)
+        cash -= fee
+        written_off = max(-cash, 0.0)  # negative balance protection: loss capped at collateral
+        if written_off >= 0.01:
+            reason = f"{reason}; LOSS BEYOND COLLATERAL WRITTEN OFF: {written_off:.2f}"
+        cash += written_off
+        buying_power += cash
+        total_commissions += fee
+        trade_count += 1
+        trades.append({
+            "date": date_str, "type": trade_type,
+            "price": round(cover_price, price_dec), "shares": shares,
+            "fee": fee, "pnl": round(cash - locked_margin, 2),
+            "reason": reason,
+        })
+        locked_margin = 0.0
+        position = 0
+
     for i in range(len(df)):
         row = df.iloc[i]
         price = float(row["Close"])
@@ -587,14 +660,27 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
         exec_reason = row.get("Execution_Reason", None)
         exec_reason = str(exec_reason) if exec_reason else ""
 
-        # ── Calculate floating PNL ──
-        floating_pnl = 0.0
-        if position > 0:
-            floating_pnl = (price - entry_price) * position
-        elif position < 0:
-            floating_pnl = (entry_price - price) * abs(position)
+        # ── MARGIN CALL: stop out a short before its loss can exceed its collateral ──
+        margin_called = False
+        if position < 0:
+            stop_out_px = _short_stop_out_price(
+                entry_price, abs(position), locked_margin, commission,
+                use_pips, slippage_abs, spread_abs,
+            )
+            if float(row.get("High", price)) >= stop_out_px:
+                # Filled at the stop-out level, or at the open if the bar gapped through it.
+                trigger_px = max(stop_out_px, float(row.get("Open", price)))
+                cover_short(quote(trigger_px)[1], date_str, "COVER (MARGIN CALL)",
+                            "STOP-OUT: COLLATERAL EXHAUSTED")
+                margin_called = True
 
-        total_equity = buying_power + locked_margin + floating_pnl
+        # ── Mark-to-market equity ──
+        if position > 0:
+            total_equity = buying_power + price * position
+        elif position < 0:
+            total_equity = buying_power + locked_margin + (entry_price - price) * abs(position)
+        else:
+            total_equity = buying_power + locked_margin
 
         # ── Track returns for Sharpe ──
         period_return = (total_equity - prev_equity) / prev_equity if prev_equity > 0 else 0
@@ -614,6 +700,9 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
             "date": date_str,
             "equity": round(total_equity, 2),
         })
+
+        if margin_called:
+            continue  # Account is flat after the stop-out; skip signals this bar
 
         # ── STOP-LOSS / TAKE-PROFIT check (before crossover) ──
         sl_triggered = False
@@ -635,73 +724,23 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
         # Force-close position on SL/TP hit
         if sl_triggered or tp_triggered:
             reason = "SL" if sl_triggered else "TP"
-            if use_pips:
-                close_bid = price - slippage_abs - spread_abs
-                close_ask = price + slippage_abs + spread_abs
-            else:
-                close_bid = price * (1 - SLIPPAGE_PCT - SPREAD_PCT)
-                close_ask = price * (1 + SLIPPAGE_PCT + SPREAD_PCT)
-
+            close_bid, close_ask = quote(price)
             if position > 0:
-                sell_price = close_bid
-                realized_pnl = (sell_price - entry_price) * position
-                buying_power += (sell_price * position - commission)
-                total_commissions += commission
-                trade_count += 1
-                trades.append({
-                    "date": date_str, "type": f"SELL ({reason})",
-                    "price": round(sell_price, price_dec), "shares": position,
-                    "fee": commission, "pnl": round(realized_pnl - commission, 2),
-                    "reason": f"{reason} EXIT",
-                })
-                position = 0
+                close_long(close_bid, date_str, f"SELL ({reason})", f"{reason} EXIT")
             elif position < 0:
-                cover_price = close_ask
-                realized_pnl = (entry_price - cover_price) * abs(position)
-                buying_power = locked_margin + realized_pnl - commission
-                locked_margin = 0.0
-                total_commissions += commission
-                trade_count += 1
-                trades.append({
-                    "date": date_str, "type": f"COVER ({reason})",
-                    "price": round(cover_price, price_dec), "shares": abs(position),
-                    "fee": commission, "pnl": round(realized_pnl - commission, 2),
-                    "reason": f"{reason} EXIT",
-                })
-                position = 0
+                cover_short(close_ask, date_str, f"COVER ({reason})", f"{reason} EXIT")
             continue  # Skip crossover logic this bar
 
         # ── EXECUTION LOGIC ──
-        # Apply slippage/spread based on asset class
-        if use_pips:
-            ask_price = price + slippage_abs + spread_abs  # Buy at ask
-            bid_price = price - slippage_abs - spread_abs  # Sell at bid
-        else:
-            ask_price = price * (1 + SLIPPAGE_PCT + SPREAD_PCT)
-            bid_price = price * (1 - SLIPPAGE_PCT - SPREAD_PCT)
+        # Apply slippage/spread based on asset class: buy at ask, sell at bid
+        bid_price, ask_price = quote(price)
 
         if crossover == 1:
             # === BULLISH CROSSOVER ===
 
             # 1) If SHORT → COVER first
             if position < 0:
-                cover_price = ask_price
-                realized_pnl = (entry_price - cover_price) * abs(position)
-                buying_power = locked_margin + realized_pnl - commission
-                locked_margin = 0.0
-                total_commissions += commission
-                trade_count += 1
-
-                trades.append({
-                    "date": date_str,
-                    "type": "COVER",
-                    "price": round(cover_price, price_dec),
-                    "shares": abs(position),
-                    "fee": commission,
-                    "pnl": round(realized_pnl - commission, 2),
-                    "reason": "REVERSE",
-                })
-                position = 0
+                cover_short(ask_price, date_str, "COVER", "REVERSE")
 
             # 2) GO LONG
             if position == 0 and buying_power > commission + 10:
@@ -736,23 +775,7 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
 
             # 1) If LONG → SELL first
             if position > 0:
-                sell_price = bid_price
-                proceeds = sell_price * position
-                realized_pnl = (sell_price - entry_price) * position
-                buying_power += (proceeds - commission)
-                total_commissions += commission
-                trade_count += 1
-
-                trades.append({
-                    "date": date_str,
-                    "type": "SELL",
-                    "price": round(sell_price, price_dec),
-                    "shares": position,
-                    "fee": commission,
-                    "pnl": round(realized_pnl - commission, 2),
-                    "reason": "REVERSE",
-                })
-                position = 0
+                close_long(bid_price, date_str, "SELL", "REVERSE")
 
             # 2) GO SHORT
             if position == 0 and buying_power > commission + 10:
@@ -782,50 +805,15 @@ def simulate_broker(df: pd.DataFrame, capital: float, asset_class: str = "stocks
                     })
 
     # ── FINAL: Close any open position at last price ──
-    if len(df) > 0:
+    if len(df) > 0 and position != 0:
         last_price = float(df.iloc[-1]["Close"])
         last_date = str(df.iloc[-1]["Date"])
-
-        if use_pips:
-            final_bid = last_price - slippage_abs - spread_abs
-            final_ask = last_price + slippage_abs + spread_abs
-        else:
-            final_bid = last_price * (1 - SLIPPAGE_PCT - SPREAD_PCT)
-            final_ask = last_price * (1 + SLIPPAGE_PCT + SPREAD_PCT)
+        final_bid, final_ask = quote(last_price)
 
         if position > 0:
-            sell_price = final_bid
-            realized_pnl = (sell_price - entry_price) * position
-            buying_power += (sell_price * position - commission)
-            total_commissions += commission
-            trades.append({
-                "date": last_date,
-                "type": "SELL (CLOSE)",
-                "price": round(sell_price, price_dec),
-                "shares": position,
-                "fee": commission,
-                "pnl": round(realized_pnl - commission, 2),
-                "reason": "END OF DATA",
-            })
-            position = 0
-            locked_margin = 0.0
-
-        elif position < 0:
-            cover_price = final_ask
-            realized_pnl = (entry_price - cover_price) * abs(position)
-            buying_power = locked_margin + realized_pnl - commission
-            total_commissions += commission
-            trades.append({
-                "date": last_date,
-                "type": "COVER (CLOSE)",
-                "price": round(cover_price, price_dec),
-                "shares": abs(position),
-                "fee": commission,
-                "pnl": round(realized_pnl - commission, 2),
-                "reason": "END OF DATA",
-            })
-            position = 0
-            locked_margin = 0.0
+            close_long(final_bid, last_date, "SELL (CLOSE)", "END OF DATA")
+        else:
+            cover_short(final_ask, last_date, "COVER (CLOSE)", "END OF DATA")
 
     # ── Final equity ──
     final_equity = buying_power + locked_margin
